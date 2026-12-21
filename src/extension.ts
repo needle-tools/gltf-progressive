@@ -20,10 +20,15 @@ const debugGC = getParam("gltf-progressive-gc");
 /**
  * Cache entry type for previously loaded LOD resources.
  * - `WeakRef`: resolved single resource (Texture or BufferGeometry) — allows garbage collection when unused
- * - `Promise`: in-flight loading request, resolved array result, or resolved null (failed load)
+ * - `BufferGeometry` or `BufferGeometry[]`: resolved mesh LODs
+ * - `Promise`: in-flight loading request or resolved null (failed load)
  * @internal
  */
-type LODCacheEntry = WeakRef<Texture | BufferGeometry> | Promise<null | Texture | BufferGeometry | BufferGeometry[]>;
+type LODCacheEntry = WeakRef<Texture | BufferGeometry> | BufferGeometry | BufferGeometry[] | Promise<null | Texture | BufferGeometry | BufferGeometry[]>;
+
+function isCachedGeometry(entry: LODCacheEntry): entry is BufferGeometry {
+    return (entry as BufferGeometry).isBufferGeometry === true;
+}
 
 const $progressiveTextureExtension = Symbol("needle-progressive-texture");
 
@@ -991,9 +996,41 @@ export class NEEDLE_progressive implements GLTFLoaderPlugin {
         }
     }
 
+    /**
+     * Evict resolved LODs whose geometries or textures are no longer in use.
+     * Pending requests are left alone. A multi-primitive LOD is evicted only
+     * when every primitive can be released.
+     * @param canEvict Determines whether a resource can safely be disposed.
+     * @returns Number of evicted LOD cache entries.
+     */
+    static evictUnusedLOD(canEvict: (resource: BufferGeometry | Texture) => boolean): number {
+        let evicted = 0;
+        for (const [key, entry] of this.cache) {
+            if (entry instanceof WeakRef) {
+                const resource = entry.deref();
+                if (resource) {
+                    if ((resource as Texture).isTexture && this.textureRefCounts.get(resource.uuid)) continue;
+                    if (!canEvict(resource)) continue;
+                }
+            } else {
+                if (!isCachedGeometry(entry) && !Array.isArray(entry)) continue;
+                const geometries = Array.isArray(entry) ? entry : [entry];
+                if (!geometries.every(canEvict)) continue;
+            }
+            this.cache.delete(key);
+            this._disposeCacheEntry(entry);
+            evicted++;
+        }
+        return evicted;
+    }
+
     /** Dispose a single cache entry's three.js resource(s) to free GPU memory. */
     private static _disposeCacheEntry(entry: LODCacheEntry): void {
-        if (entry instanceof WeakRef) {
+        if (isCachedGeometry(entry)) {
+            entry.dispose();
+        } else if (Array.isArray(entry)) {
+            for (const geometry of entry) geometry.dispose();
+        } else if (entry instanceof WeakRef) {
             // Single resource — deref and dispose if still alive
             const resource = entry.deref();
             if (resource) {
@@ -1359,10 +1396,20 @@ export class NEEDLE_progressive implements GLTFLoaderPlugin {
 
                             if (debugverbose) console.log(`Loaded Mesh \"${mesh.name}\"`, lod_url, index, mesh, KEY);
 
+                            // The LOD file's meshes only serve as decoding containers.
+                            // Release their references after extracting the geometry so
+                            // external resource-user tracking cannot retain them.
+                            const releaseMesh = (object: Object3D) => {
+                                if ((object as Mesh).isMesh) {
+                                    (object as Mesh).geometry = null!;
+                                    (object as Mesh).material = null!;
+                                }
+                            };
+                            let result: BufferGeometry | BufferGeometry[];
                             if ((mesh as Mesh).isMesh === true) {
                                 const geo = (mesh as Mesh).geometry as BufferGeometry;
                                 NEEDLE_progressive.assignLODInformation(LOD.url, geo, LODKEY, level, 0);
-                                return resolve(geo);
+                                result = geo;
                             }
                             else {
                                 const geometries = new Array<BufferGeometry>();
@@ -1374,8 +1421,11 @@ export class NEEDLE_progressive implements GLTFLoaderPlugin {
                                         geometries.push(geo);
                                     }
                                 }
-                                return resolve(geometries);
+                                result = geometries;
                             }
+                            mesh.traverse(releaseMesh);
+                            for (const scene of gltf.scenes) scene.traverse(releaseMesh);
+                            return resolve(result);
                         }
                         else if (debug) {
                             console.warn("Could not find mesh with guid", ext.guid, gltf.parser.json);
@@ -1401,13 +1451,9 @@ export class NEEDLE_progressive implements GLTFLoaderPlugin {
                         // The FinalizationRegistry will auto-clean this entry when the resource is GC'd.
                         this.cache.set(KEY, new WeakRef(res));
                         NEEDLE_progressive._resourceRegistry.register(res, KEY);
-                    } else if (Array.isArray(res)) {
-                        // For BufferGeometry[] (multi-primitive meshes), use a resolved promise.
-                        // This keeps geometries in memory as they should not be GC'd (mesh LODs stay cached).
-                        this.cache.set(KEY, Promise.resolve(res));
                     } else {
-                        // For single BufferGeometry, keep in memory (don't use WeakRef)
-                        this.cache.set(KEY, Promise.resolve(res));
+                        // Resolved mesh LODs remain cached until explicitly evicted.
+                        this.cache.set(KEY, res);
                     }
                 } else {
                     // Failed load — replace with clean resolved promise to release loading closure.
@@ -1459,6 +1505,15 @@ export class NEEDLE_progressive implements GLTFLoaderPlugin {
         }
 
         if (debugverbose) console.log(`LOD ${level} was already loading/loaded: ${key}`);
+
+        if (isCachedGeometry(existing) || Array.isArray(existing)) {
+            const geometries = Array.isArray(existing) ? existing : [existing];
+            if (geometries.every(geometry => geometry.attributes.position?.array)) {
+                return { found: true, value: existing as T };
+            }
+            this.cache.delete(key);
+            return { found: false };
+        }
 
         if (existing instanceof WeakRef) {
             const derefed = existing.deref();

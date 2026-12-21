@@ -4,9 +4,17 @@ All notable changes to this package will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [4.0.0-alpha.9] - 2026-11-17
-- Pass renderer lighting when retrieving unified render lists on Three r186.
-- Reuse the active renderer's compressed-texture support in progressive workers without creating a legacy WebGL renderer.
+## 4.0.0-alpha.9 – 2026-12-21 – Progressive LOD memory cleanup
+
+### Added
+
+- Call `NEEDLE_progressive.evictUnusedLOD(canEvict)` to release cached mesh and texture LODs when switching scenes. The callback determines which resources can be disposed, while pending loads and textures still used by tracked materials are preserved.
+
+### Fixed
+
+- Temporary meshes created to decode progressive LOD files now release their geometry and material references after extraction, allowing unused geometry to be reclaimed.
+- Fixed progressive worker texture decoding to reuse the active renderer's compressed-texture support without creating a legacy WebGL renderer.
+- Fixed lighting in unified render lists on Three r186 by passing the renderer's lighting data.
 
 ## [4.0.0-alpha.6] - 2026-10-12
 - Add: `disposeLoaders()` releases shared Draco and KTX2 decoder workers. Loaders are recreated when another scene needs them.
